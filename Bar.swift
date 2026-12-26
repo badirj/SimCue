@@ -265,6 +265,7 @@ if CommandLine.arguments.count < 4 {
     exit(2)
 }
 let targetName = CommandLine.arguments[1]
+let simulatorBundle = "com.apple.iphonesimulator"
 var windowID: Int?
 var missingSince: TimeInterval?
 var closing = false
@@ -284,7 +285,7 @@ var closing = false
     if closing { closeWithSimulator(); return }
     guard let screen = NSScreen.screens.first else { return }
     let now = ProcessInfo.processInfo.systemUptime
-    let processes = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.iphonesimulator")
+    let processes = NSRunningApplication.runningApplications(withBundleIdentifier: simulatorBundle)
     let ids = Set(processes.map { Int($0.processIdentifier) })
     let windows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], 0) as? [[String: Any]] ?? []
     // Minimized windows still exist. A closed device window disappears entirely.
@@ -308,8 +309,14 @@ var closing = false
        let x = b["X"], let y = b["Y"], let width = b["Width"], let height = b["Height"] {
         windowID = w["kCGWindowNumber"] as? Int
         missingSince = nil
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let simulatorPID = w["kCGWindowOwnerPID"] as? Int
+        // SimCue becomes active while its save or reset dialog is in use.
+        let companionIsActive = frontmostPID == ProcessInfo.processInfo.processIdentifier
+        let simulatorIsActive = frontmostPID.map(Int.init) == simulatorPID
         guard w["kCGWindowIsOnscreen"] as? Bool == true,
-              processes.contains(where: { !$0.isHidden }) else { hidePanels(); return }
+              processes.contains(where: { Int($0.processIdentifier) == simulatorPID && !$0.isHidden }),
+              simulatorIsActive || companionIsActive else { hidePanels(); return }
         let phone = CGRect(x: x, y: screen.frame.height-y-height, width: width, height: height)
         let area = (NSScreen.screens.first { $0.frame.contains(CGPoint(x: phone.midX, y: phone.midY)) } ?? screen).visibleFrame
         let right = phone.maxX + 8
@@ -335,7 +342,12 @@ let observer = NSWorkspace.shared.notificationCenter.addObserver(
     forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
 ) { note in
     let terminated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-    if terminated?.bundleIdentifier == "com.apple.iphonesimulator" { DispatchQueue.main.async { closeWithSimulator() } }
+    if terminated?.bundleIdentifier == simulatorBundle { DispatchQueue.main.async { closeWithSimulator() } }
+}
+let activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+    forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+) { _ in
+    DispatchQueue.main.async { follow() }
 }
 DispatchQueue.main.async { follow() }
 Timer.scheduledTimer(withTimeInterval: 0.10, repeats: true) { _ in DispatchQueue.main.async { follow() } }

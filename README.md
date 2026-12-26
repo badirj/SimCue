@@ -50,7 +50,7 @@ cp examples/demo.json simcue.json  # in a fresh checkout
 
 Click **SimCue** beside the toolbar, then **Onboarding**. Tap **Get started** in Cue Lab and save a snapshot with **Save current**. Now switch back to onboarding and click your snapshot to return home.
 
-Click **SimCue** again or **×** to collapse. Right-click **SimCue** and choose **Quit SimCue** before switching projects. Double-click SimCue.command to start it again. Closing the device window or quitting Simulator exits the panel after pending changes finish. A minimized or hidden simulator hides both controls.
+Click **SimCue** again or **×** to collapse. Right-click **SimCue** and choose **Quit SimCue** before switching projects. Double-click SimCue.command to start it again. Closing the device window or quitting Simulator exits the panel after pending changes finish. Both controls hide when you switch apps or minimize Simulator. They return in their previous state when you switch back.
 
 The panel tracks the named window and pins commands to the device UDID. Use a single visible phone if macOS hides window titles. The launcher waits up to 30 seconds for a window on startup.
 
