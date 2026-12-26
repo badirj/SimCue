@@ -6,6 +6,36 @@ Replay onboarding, jump to a saved profile, or test a new language without reins
 
 SimCue runs as a separate macOS utility. It follows the Simulator window without changing Xcode or Apple’s Simulator app.
 
+## Copy this into your coding agent
+
+Open your iOS app project in Codex, Claude Code, or another agent with terminal access. Copy the entire prompt below.
+
+```text
+Set up SimCue for this iOS app so I can pick test scenarios from a panel beside Simulator.
+
+Use https://github.com/badirj/SimCue for the CLI and read AGENT_GUIDE.md. If SimCue
+is missing, clone it to a tools directory outside this app and use its simcue.py
+with the absolute path to this project's simcue.json.
+
+Inspect the app source, routes, saved preferences, debug hooks and test fixtures.
+Identify the installed app and booted simulator. Create or extend simcue.json
+without overwriting existing scenes or snapshots.
+
+Cover first launch, onboarding in progress and complete, signed-in and signed-out
+states, free and premium, credits or limits, empty and populated screens, and
+app-specific success, loading, error and offline states where supported. Use verified
+local preferences, existing debug hooks, or sandbox fixtures. Build a debug-only
+test entry point if needed. Use test identities and keep live accounts, payments
+and production data outside this workflow.
+
+Save a uniquely named starting snapshot before changing local data. Register scenes
+with simcue scene, use simcue mock to launch them, and verify the visible result.
+Capture with simcue save only when a scenario survives relaunch, then check it with
+simcue restore. Validate the config, open simcue bar, and leave the requested
+scenarios selectable. Tell me which worked visibly and which need a fixture or
+backend adapter. Keep app data, credentials and machine-specific paths out of commits.
+```
+
 ## Try it
 
 Requires macOS, Xcode with an iOS Simulator runtime, Python 3.9+, and an APFS home directory. Start one iPhone Simulator first.
