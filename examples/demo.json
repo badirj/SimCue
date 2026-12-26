@@ -1,0 +1,12 @@
+{
+  "name": "Cue Lab",
+  "bundle": "dev.simcue.lab",
+  "scenes": {
+    "onboarding": {"title": "Onboarding", "preferences": {"completed": false}},
+    "home": {"title": "Skip onboarding", "preferences": {"completed": true}},
+    "premium-user": {"title": "Premium user", "arguments": ["-SimCuePremium", "YES"]},
+    "streak-30": {"title": "30 day streak", "arguments": ["-SimCueStreak", "30"]}
+  },
+  "networkHook": true,
+  "locales": ["en-US", "tr-TR"]
+}
