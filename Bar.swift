@@ -10,6 +10,9 @@ struct Config: Decodable {
     let scenes: [String: Scene]?
     let locales: [String]?
     let networkHook: Bool?
+    let prompt: String
+    let matches: [String]
+    let watch: [String]
     let undo: Bool
 }
 
@@ -20,7 +23,23 @@ final class Model: ObservableObject {
     @Published var status = "Connecting…"
     @Published var failed = false
     @Published var selected = ""
-    let cli = Array(CommandLine.arguments.dropFirst())
+    let cli = Array(CommandLine.arguments.dropFirst(2))
+    private var stamps: [Date?] = []
+    private var lastReload = Date.distantPast
+    private var revision = 0
+    private func timestamps(_ paths: [String]) -> [Date?] {
+        paths.map { (try? FileManager.default.attributesOfItem(atPath: $0))?[.modificationDate] as? Date }
+    }
+
+    func reloadIfChanged() {
+        guard expanded, !busy, let paths = config?.watch else { return }
+        let current = timestamps(paths)
+        if current != stamps && Date().timeIntervalSince(lastReload) > 2 {
+            lastReload = Date()
+            stamps = current
+            execute(background: true)
+        }
+    }
 
     func invoke(_ args: [String]) throws -> Data {
         let p = Process(), out = Pipe()
@@ -39,24 +58,32 @@ final class Model: ObservableObject {
         return result
     }
 
-    func execute(_ args: [String] = [], _ label: String = "Ready") {
+    func execute(_ args: [String] = [], _ label: String = "Ready", background: Bool = false) {
         guard !busy else { return }
-        busy = true
+        revision += 1
+        let request = revision
+        busy = !background
         failed = false
-        status = args.isEmpty ? "Connecting…" : "Applying…"
+        if !background { status = args.isEmpty ? "Connecting…" : "Applying…" }
         DispatchQueue.global().async {
             do {
                 if !args.isEmpty { _ = try self.invoke(args) }
-                let next = try JSONDecoder().decode(Config.self, from: self.invoke(["list"]))
+                let next = try JSONDecoder().decode(Config.self, from: self.invoke(["panel-data"]))
                 DispatchQueue.main.async {
+                    guard self.revision == request else { return }
                     self.config = next
-                    self.status = label
-                    self.selected = args.joined(separator: " ")
+                    self.stamps = self.timestamps(next.watch)
+                    self.status = !args.isEmpty ? label : next.matches.count == 1
+                        ? "Prefs match " + (next.scenes?[next.matches[0]]?.title ?? next.matches[0])
+                        : (next.matches.isEmpty ? label : "Multiple preference matches")
+                    self.selected = next.matches.count == 1 ? "mock " + next.matches[0] : ""
                     self.busy = false
                 }
             } catch {
                 DispatchQueue.main.async {
+                    guard self.revision == request else { return }
                     self.status = error.localizedDescription
+                    self.selected = ""
                     self.failed = true
                     self.busy = false
                 }
@@ -78,7 +105,7 @@ struct Row: View {
                 Image(systemName: icon).frame(width: 16).foregroundColor(active ? mint : .secondary)
                 Text(title).lineLimit(1)
                 Spacer()
-                if active { Image(systemName: "checkmark").foregroundColor(mint) }
+                if active { Image(systemName: "checkmark").foregroundColor(mint).help("Matches saved preferences") }
             }.padding(9).background(active ? mint.opacity(0.13) : Color.white.opacity(hover ? 0.11 : 0.04))
                 .cornerRadius(8).contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hover = $0 }
@@ -133,9 +160,20 @@ struct Bar: View {
             if let c = model.config {
                 Text(c.name ?? c.bundle).font(.headline).lineLimit(1).padding(.top, 6)
                 Text(c.simulator).foregroundColor(.secondary).font(.caption).lineLimit(1)
+                Button {
+                    let clipboard = NSPasteboard.general
+                    clipboard.clearContents()
+                    clipboard.setString(c.prompt, forType: .string)
+                    model.status = "Prompt copied"
+                } label: {
+                    Label("Copy AI prompt", systemImage: "sparkles")
+                        .font(.system(size: 12, weight: .medium)).foregroundColor(mint)
+                        .frame(maxWidth: .infinity).padding(.vertical, 7)
+                        .background(mint.opacity(0.09)).cornerRadius(8)
+                }.buttonStyle(.plain).help("Copy local setup instructions for your coding agent")
                 ScrollView {
                     VStack(alignment: .leading, spacing: 5) {
-                        if let scenes = c.scenes {
+                        if let scenes = c.scenes, !scenes.isEmpty {
                             heading("SCENES")
                             ForEach(scenes.keys.sorted(by: { ($0 == "onboarding" ? 0 : 1, $0) < ($1 == "onboarding" ? 0 : 1, $1) }), id: \.self) { k in
                                 row(scenes[k]?.title ?? k, k == "onboarding" ? "arrow.counterclockwise" : "forward.end.fill", "mock", k)
@@ -222,13 +260,56 @@ final class Panel: NSPanel {
     }
 }
 
-func follow() {
+if CommandLine.arguments.count < 4 {
+    fputs("Start SimCue with simcue bar or SimCue.command.\n", stderr)
+    exit(2)
+}
+let targetName = CommandLine.arguments[1]
+var windowID: Int?
+var missingSince: TimeInterval?
+var closing = false
+
+@MainActor func hidePanels() {
+    if launcher.isVisible { launcher.orderOut(nil) }
+    if panel.isVisible { panel.orderOut(nil) }
+}
+
+@MainActor func closeWithSimulator() {
+    closing = true
+    hidePanels()
+    if !model.busy { NSApp.terminate(nil) }
+}
+
+@MainActor func follow() {
+    if closing { closeWithSimulator(); return }
     guard let screen = NSScreen.screens.first else { return }
-    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], 0) as? [[String: Any]] ?? []
-    for w in windows where w["kCGWindowOwnerName"] as? String == "Simulator" {
-        guard let b = w["kCGWindowBounds"] as? [String: CGFloat],
-              let x = b["X"], let y = b["Y"], let width = b["Width"], let height = b["Height"],
-              width > 180, height > 260, w["kCGWindowLayer"] as? Int == 0 else { continue }
+    let now = ProcessInfo.processInfo.systemUptime
+    let processes = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.iphonesimulator")
+    let ids = Set(processes.map { Int($0.processIdentifier) })
+    let windows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], 0) as? [[String: Any]] ?? []
+    // Minimized windows still exist. A closed device window disappears entirely.
+    let devices = windows.filter { w in
+        guard let pid = w["kCGWindowOwnerPID"] as? Int, ids.contains(pid),
+              w["kCGWindowLayer"] as? Int == 0,
+              let b = w["kCGWindowBounds"] as? [String: CGFloat],
+              let width = b["Width"], let height = b["Height"] else { return false }
+        return width > 160 && height > 160
+    }
+    let named = devices.filter { ($0["kCGWindowName"] as? String) == targetName }
+    let pinned = devices.first { w in
+        guard let id = windowID else { return false }
+        return w["kCGWindowNumber"] as? Int == id
+    }
+    // Titles may be hidden by macOS. Never jump from a pinned phone to another one.
+    let hiddenTitle = (devices.first?["kCGWindowName"] as? String ?? "").isEmpty
+    let single = windowID == nil && devices.count == 1 && hiddenTitle
+    let target = pinned ?? (named.count == 1 ? named.first : (single ? devices.first : nil))
+    if let w = target, let b = w["kCGWindowBounds"] as? [String: CGFloat],
+       let x = b["X"], let y = b["Y"], let width = b["Width"], let height = b["Height"] {
+        windowID = w["kCGWindowNumber"] as? Int
+        missingSince = nil
+        guard w["kCGWindowIsOnscreen"] as? Bool == true,
+              processes.contains(where: { !$0.isHidden }) else { hidePanels(); return }
         let phone = CGRect(x: x, y: screen.frame.height-y-height, width: width, height: height)
         let area = (NSScreen.screens.first { $0.frame.contains(CGPoint(x: phone.midX, y: phone.midY)) } ?? screen).visibleFrame
         let right = phone.maxX + 8
@@ -240,8 +321,9 @@ func follow() {
         } else if panel.isVisible { panel.orderOut(nil) }
         return
     }
-    if launcher.isVisible { launcher.orderOut(nil) }
-    if panel.isVisible { panel.orderOut(nil) }
+    hidePanels()
+    if missingSince == nil { missingSince = now }
+    if now - (missingSince ?? now) > (windowID == nil ? 30 : 1.2) { closeWithSimulator() }
 }
 
 let app = NSApplication.shared
@@ -249,6 +331,15 @@ app.setActivationPolicy(.accessory)
 let model = Model()
 let launcher = Panel(Launcher(model: model), width: 112, height: 36)
 let panel = Panel(Bar(model: model), width: 214, height: 552)
-follow()
-Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in follow() }
+let observer = NSWorkspace.shared.notificationCenter.addObserver(
+    forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+) { note in
+    let terminated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+    if terminated?.bundleIdentifier == "com.apple.iphonesimulator" { DispatchQueue.main.async { closeWithSimulator() } }
+}
+DispatchQueue.main.async { follow() }
+Timer.scheduledTimer(withTimeInterval: 0.10, repeats: true) { _ in DispatchQueue.main.async { follow() } }
+Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+    DispatchQueue.main.async { if !closing && panel.isVisible { model.reloadIfChanged() } }
+}
 app.run()

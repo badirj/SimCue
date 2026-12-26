@@ -4,13 +4,14 @@ import argparse
 import fcntl
 import json
 import os
+import plistlib
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-import plistlib
 
 ROOT = Path(__file__).resolve().parent
 HOME = Path.home() / "Library/Application Support/SimCue"
@@ -201,6 +202,158 @@ def change(c, uid, base, command, value):
     print(command, value or "", "·", bundle)
 
 
+def validate(c):
+    if not isinstance(c, dict) or not isinstance(c.get("bundle"), str):
+        raise ValueError("Expected a config object with a bundle")
+    slug(c["bundle"])
+    for key in ("name", "device"):
+        if key in c and not isinstance(c[key], str):
+            raise ValueError(f"{key} must be a string")
+    if "networkHook" in c and type(c["networkHook"]) is not bool:
+        raise ValueError("networkHook must be a boolean")
+    locales = c.get("locales", [])
+    if not isinstance(locales, list) or any(not isinstance(v, str) or not re.fullmatch("[a-z]{2}-[A-Z]{2}", v) for v in locales):
+        raise ValueError("Expected locales like en-US")
+    if not isinstance(c.get("scenes", {}), dict):
+        raise ValueError("scenes must be an object")
+    for key, scene in c.get("scenes", {}).items():
+        slug(key)
+        if not isinstance(scene, dict) or not isinstance(scene.get("title", key), str):
+            raise ValueError(f"Invalid scene: {key}")
+        for field in ("arguments", "adapter"):
+            if field in scene:
+                items = scene[field]
+                if not isinstance(items, list) or not items or not all(isinstance(x, str) and "\x00" not in x for x in items):
+                    raise ValueError(f"{key}: expected a nonempty string array for {field}")
+        prefs = scene.get("preferences", {})
+        if not isinstance(prefs, dict) or any(not k or k.startswith("-") or "\x00" in k or
+                type(v) not in (str, int, bool, float) for k, v in prefs.items()):
+            raise ValueError(f"{key}: expected scalar preferences")
+        if not any(scene.get(k) for k in ("arguments", "adapter", "preferences")):
+            raise ValueError(f"{key}: missing preferences, arguments or adapter")
+    return c
+
+
+def write_config(path, c, create=False):
+    validate(c)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(c, f, indent=2, ensure_ascii=False, allow_nan=False)
+            f.write("\n")
+            f.flush()
+            if create:
+                os.link(tmp, path)
+            else:
+                tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def add_scene(path, key, title, prefs, arguments):
+    slug(key)
+    # Serialize read-modify-write even when two agents add different scenes.
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        c = validate(json.loads(path.read_text()))
+        scenes = c.setdefault("scenes", {})
+        if key in scenes:
+            raise ValueError(f"Scene {key} already exists")
+        scene = {"title": title or key}
+        if prefs is not None:
+            scene["preferences"] = prefs
+        if arguments is not None:
+            scene["arguments"] = arguments
+        scenes[key] = scene
+        write_config(path, c)
+    finally:
+        os.close(fd)
+
+
+def installed(uid):
+    raw = sim("listapps", uid)
+    apps = json.loads(run("plutil", "-convert", "json", "-o", "-", "-", input=raw))
+    return {bundle: app.get("CFBundleDisplayName") or app.get("CFBundleName") or bundle
+            for bundle, app in apps.items() if app.get("ApplicationType") == "User"}
+
+
+def preferences(uid, bundle):
+    data = Path(sim("get_app_container", uid, bundle, "data"))
+    file = data / "Library/Preferences" / (bundle + ".plist")
+    if file.resolve() != file:
+        raise ValueError("Unsafe preferences path")
+    try:
+        return plistlib.loads(file.read_bytes()), file
+    except FileNotFoundError:
+        return {}, file
+    except plistlib.InvalidFileException:
+        raise ValueError("Cannot read app preferences")
+
+
+def detect(c, prefs):
+    matches = []
+    for name, scene in c.get("scenes", {}).items():
+        expected = scene.get("preferences")
+        if not expected or scene.get("arguments") or scene.get("adapter"):
+            continue
+        if all(type(prefs.get(k)) is type(v) and prefs[k] == v for k, v in expected.items()):
+            matches.append(name)
+    candidates = {k: v for k, v in prefs.items() if type(v) is bool and
+                  re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", k) and
+                  re.search("onboard|tutorial|welcome|first[_-]?launch|intro|^completed$", k, re.I) and
+                  not re.search("token|secret|password|auth|session|credential", k, re.I)}
+    return {"matches": matches, "candidates": candidates}
+
+
+LINK_LABEL = "dev.simcue.attach"
+
+
+def unlink():
+    job = HOME / (LINK_LABEL + ".plist")
+    if job.exists():
+        domain = f"gui/{os.getuid()}/{LINK_LABEL}"
+        if subprocess.run(["launchctl", "print", domain], capture_output=True).returncode == 0:
+            run("launchctl", "bootout", domain)
+        job.unlink()
+
+
+def link(config, uid, bundle):
+    # Session-scoped. Let launchd watch CoreSimulator instead of leaving a polling daemon.
+    device_file = Path.home() / "Library/Developer/CoreSimulator/Devices" / uid / "device.plist"
+    if not device_file.is_file():
+        raise ValueError("Link requires a Simulator in the default device set")
+    job = HOME / (LINK_LABEL + ".plist")
+    unlink()
+    job.write_bytes(plistlib.dumps({
+        "Label": LINK_LABEL,
+        "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "--config", str(config),
+                             "--device", uid, "--bundle", bundle, "attach"],
+        "WatchPaths": [str(device_file)],
+        "AbandonProcessGroup": True,
+        "ThrottleInterval": 2,
+    }))
+    run("launchctl", "bootstrap", f"gui/{os.getuid()}", str(job))
+    print("Linked for this login session. Run simcue unlink to disable.")
+
+
+def agent_prompt(config, bundle, uid):
+    cli = shlex.join([sys.executable, str(Path(__file__).resolve()), "--config", str(config),
+                      "--bundle", bundle, "--device", uid])
+    return f"""Set up reusable SimCue test scenes for my local iOS Simulator app {bundle}.
+Use this exact command prefix in the app workspace:
+{cli}
+Append one subcommand per invocation. If the config is absent, use init. Inspect list and detect first.
+Check the app source for actual onboarding flags, debug launch arguments and test-only fixtures.
+Treat candidates as hints. Never infer premium, server state or a screen from local flags alone.
+Use scene NAME --title TITLE --preferences '{{"verifiedKey":true}}' with real keys or --arguments '["-VerifiedFlag","YES"]'.
+Preserve existing scenes. Do not add executable adapters, access production, or include secrets.
+If I requested snapshots, save the starting state under a unique name before changes.
+Use mock NAME, verify the UI and save NAME only for durable states. Restore the starting snapshot afterward.
+Never reset data. Run validate and list, then report selectable scenes, verified results and missing hooks.
+The open panel refreshes automatically. Avoid sharing local paths or app data."""
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -210,13 +363,59 @@ def main():
     subs = parser.add_subparsers(dest="command", required=True)
     for name in ("save", "restore", "mock", "locale", "network"):
         subs.add_parser(name).add_argument("value")
-    for name in ("list", "undo", "bar", "launch"):
+    subs.add_parser("init", help="Create a project config for --bundle")
+    scene = subs.add_parser("scene", help="Register a reusable scene without launching the app")
+    scene.add_argument("key")
+    scene.add_argument("--title")
+    scene.add_argument("--preferences", type=json.loads)
+    scene.add_argument("--arguments", type=json.loads)
+    for name in ("list", "undo", "bar", "launch", "apps", "detect", "validate", "link", "unlink", "attach", "agent", "panel-data"):
         subs.add_parser(name)
     subs.add_parser("reset").add_argument("--yes", action="store_true", required=True)
     a = parser.parse_args()
     config = a.config.resolve()
-    c = json.loads(config.read_text()) if config.exists() else {}
+    if a.command == "unlink":
+        unlink()
+        return
+    if a.command == "attach":
+        if subprocess.run(["pgrep", "-x", "Simulator"], capture_output=True).returncode:
+            return
+        if not a.device or not re.fullmatch(r"[0-9a-fA-F-]{36}", a.device):
+            return
+        file = Path.home() / "Library/Developer/CoreSimulator/Devices" / a.device / "device.plist"
+        info = plistlib.loads(file.read_bytes())
+        if info.get("state") not in (2, 3) or info.get("UDID") != a.device:
+            return
+    if a.command == "apps":
+        d = device(a.device)
+        print(json.dumps({"device": d["udid"], "apps": installed(d["udid"])}))
+        return
+    if a.command == "init":
+        if config.exists():
+            parser.error("Config already exists")
+        if not a.bundle:
+            parser.error("Specify --bundle BEFORE init. Run apps to list installed apps.")
+        d = device(a.device)
+        apps = installed(d["udid"])
+        if a.bundle not in apps:
+            parser.error("Bundle not installed. Run apps to list installed apps.")
+        initial = {"bundle": a.bundle, "name": apps[a.bundle], "scenes": {}}
+        if a.device:
+            initial["device"] = a.device
+        write_config(config, initial, create=True)
+        print(json.dumps(initial))
+        return
+    c = validate(json.loads(config.read_text())) if config.exists() else {}
+    if a.command in ("scene", "validate"):
+        if not c or (a.bundle and c["bundle"] != a.bundle):
+            parser.error("Select the matching config, or run init first")
+        if a.command == "scene":
+            add_scene(config, a.key, a.title, a.preferences, a.arguments)
+        print(json.dumps({"ok": True, "config": str(config)}))
+        return
     if a.bundle and a.bundle != c.get("bundle"):
+        if c and a.command in ("panel-data", "attach"):
+            parser.error("Config target changed. Quit and reopen the panel.")
         c = {"bundle": a.bundle}
     if not c.get("bundle"):
         parser.error("Provide --bundle or a simcue.json in the current directory")
@@ -235,14 +434,39 @@ def main():
             run("open", "-a", "Simulator", "--args", "-CurrentDeviceUDID", target)
         else:
             run("open", "-a", "Simulator")
-    d = device(target)
+    d = ({"name": info["name"], "udid": a.device} if a.command == "attach" else device(target))
     uid = d["udid"]
     base = HOME / uid / bundle
     base.mkdir(parents=True, exist_ok=True)
-    if a.command == "list":
-        print(json.dumps(dict(c, snapshots=snapshots(base), simulator=d["name"],
-                              undo=(base / UNDO / ".ready").exists())))
-    elif a.command == "bar":
+    if a.command == "agent":
+        print(agent_prompt(config, bundle, uid))
+    elif a.command in ("list", "detect", "panel-data"):
+        prefs, file = preferences(uid, bundle)
+        result = detect(c, prefs)
+        if a.command != "detect":
+            result.pop("candidates")
+            result.update(bundle=bundle, name=c.get("name"), simulator=d["name"],
+                          scenes={k: {"title": v.get("title", k)} for k, v in c.get("scenes", {}).items()},
+                          snapshots=snapshots(base), locales=c.get("locales"),
+                          networkHook=c.get("networkHook", False), undo=(base / UNDO / ".ready").exists())
+            if a.command == "panel-data":
+                result.update(watch=[str(config), str(base), str(file)],
+                              prompt=agent_prompt(config, bundle, uid))
+        print(json.dumps(result))
+    elif a.command in ("bar", "attach", "link"):
+        guard = (HOME / ".bar.lock").open("a+")
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            guard.seek(0)
+            if a.command == "attach" or guard.read() == json.dumps([str(config), uid, bundle]):
+                if a.command == "link":
+                    link(config, uid, bundle)
+                return
+            raise ValueError("Right-click the SimCue button and quit the existing panel first.")
+        guard.truncate(0)
+        guard.write(json.dumps([str(config), uid, bundle]))
+        guard.flush()
         contents = ROOT / ".build/SimCue.app/Contents"
         exe = contents / "MacOS/SimCue"
         exe.parent.mkdir(parents=True, exist_ok=True)
@@ -255,12 +479,9 @@ def main():
             }))
             run("xcrun", "swiftc", str(source), "-o", str(exe))
             run("codesign", "--force", "--sign", "-", str(contents.parent))
-        guard = (HOME / ".bar.lock").open("w")
-        try:
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("Right-click the SimCue button and quit the existing panel first.")
-        subprocess.Popen([str(exe), sys.executable, str(Path(__file__).resolve()),
+        if a.command == "link":
+            link(config, uid, bundle)
+        subprocess.Popen([str(exe), d["name"], sys.executable, str(Path(__file__).resolve()),
                           "--config", str(config), "--bundle", bundle, "--device", uid],
                          pass_fds=(guard.fileno(),), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
@@ -269,6 +490,8 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise ValueError("A change is already running")
+            if config.exists():
+                os.chdir(config.parent)
             change(c, uid, base, a.command, getattr(a, "value", None))
 
 

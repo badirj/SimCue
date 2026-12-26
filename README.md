@@ -20,9 +20,32 @@ cp examples/demo.json simcue.json  # in a fresh checkout
 
 Click **SimCue** beside the toolbar, then **Onboarding**. Tap **Get started** in Cue Lab and save a snapshot with **Save current**. Now switch back to onboarding and click your snapshot to return home.
 
-Click **SimCue** again or **×** to collapse. Right-click **SimCue** and choose **Quit SimCue** before switching projects. Double-click SimCue.command to start it again. The utility stays running when Simulator is closed and shows the button again when a device window returns.
+Click **SimCue** again or **×** to collapse. Right-click **SimCue** and choose **Quit SimCue** before switching projects. Double-click SimCue.command to start it again. Closing the device window or quitting Simulator exits the panel after pending changes finish. A minimized or hidden simulator hides both controls.
 
-The panel follows the front Simulator device window. With several windows open it may sit beside a different phone. Check the device name in the panel. The command target is pinned to its UDID.
+The panel tracks the named window and pins commands to the device UDID. Use a single visible phone if macOS hides window titles. The launcher waits up to 30 seconds for a window on startup.
+
+Run `./simcue.py link` with the target booted to have macOS reopen the panel on that device’s next boot during this login session. This replaces any previous link. It registers a launchd file watch for the local CoreSimulator device plist. No always-running helper is needed. Run `./simcue.py unlink` to remove the watch. The feature uses the default device directory and depends on the local runtime writing boot events. Use `bar` manually if needed.
+
+## Set up an app with a coding agent
+
+Click **Copy AI prompt** in the panel and paste it into your local coding assistant in the app workspace. The prompt includes local paths, bundle and device ID. Review it before sharing. SimCue itself never calls an AI service.
+
+For a fresh project, give your assistant [the agent guide](AGENT_GUIDE.md) or run these commands in the project directory with the CLI on PATH.
+
+```sh
+simcue apps
+simcue --bundle dev.simcue.lab init
+simcue detect
+simcue scene intro --title "Welcome" --preferences '{"completed":false}'
+simcue scene home --title "Home" --preferences '{"completed":true}'
+simcue validate
+simcue list
+simcue bar
+```
+
+These flags are for Cue Lab. Confirm your own keys in source. The panel watches the config, local snapshot directory and preferences for changes. A checkmark means that exactly one preferences-only scene matches the values on disk. Launch arguments, backend state, current screen and missing keys cannot be inferred. No snapshot is captured automatically.
+
+## Try more commands with the demo config
 
 ```sh
 ./simcue.py mock onboarding
@@ -39,7 +62,7 @@ The panel follows the front Simulator device window. With several windows open i
 ./simcue.py undo
 ```
 
-Optional shortcut: run `ln -s "$PWD/simcue.py" ~/.local/bin/simcue` if that directory is on PATH. Config is read from the working directory. Refresh the panel after changes made through the CLI.
+Optional shortcut: run `ln -s "$PWD/simcue.py" ~/.local/bin/simcue` if that directory is on PATH. Config is read from the working directory. Use Refresh if an external change is delayed.
 
 ## Use your app
 
